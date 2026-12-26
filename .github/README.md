@@ -11,7 +11,9 @@ You need an NVIDIA GPU (GTX 16 series or RTX) with driver 570 or newer.
 
 ## How it works
 
-Once a day, [a GitHub workflow](workflows/unofficial-windows.yml) merges new upstream commits into this fork. If there is new code, it builds it and publishes a release with the program, checksums and the exact source.
+Once a day, [a GitHub workflow](workflows/unofficial-windows.yml) checks LichtFeld Studio for new commits. If there is new code, it downloads that source, builds it and publishes a release with the program, checksums and the exact source.
+
+The source code in this repository is not used for the builds and may be out of date. For the source of a build, use the `-source.tar.gz` file in its release.
 
 The only changes to the program are its name, logos, splash screen and repository link. They are applied during the build by [`fork/apply_branding.py`](../fork/apply_branding.py).
 

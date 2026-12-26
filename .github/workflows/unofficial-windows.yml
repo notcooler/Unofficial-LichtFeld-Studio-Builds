@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Fork-only workflow. Once a day it:
-#   1. merges new upstream commits into this fork,
-#   2. builds upstream's newest commit for Windows if it has no release yet,
+#   1. looks up upstream's newest commit and stops if it already has a release,
+#   2. downloads that source straight from upstream and builds it for Windows,
 #   3. publishes the zip, its checksum and the exact source as a GitHub Release.
+#
+# The source code stored in this fork is not used, so it never needs merging.
 #
 # Running it installs the NVIDIA CUDA Toolkit silently, which accepts NVIDIA's EULA:
 # https://docs.nvidia.com/cuda/eula/index.html
@@ -37,44 +39,9 @@ env:
   UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
 
 jobs:
-  sync:
-    name: Merge upstream into this fork
-    # Upstream itself must never run this if the file ends up there.
-    if: github.repository != 'MrNeRF/LichtFeld-Studio' && github.ref_name == 'master'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          # GitHub's built-in token may not push changes to workflow files. The optional
-          # SYNC_TOKEN secret (a token with "contents" and "workflows" write) can.
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
-
-      - name: Merge and push
-        run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git fetch --no-tags "https://github.com/$UPSTREAM.git" master
-          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
-            echo 'Already up to date with upstream.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if ! git merge --no-edit -m "Merge upstream $(git rev-parse --short FETCH_HEAD)" FETCH_HEAD; then
-            git merge --abort || true
-            echo '::warning::Upstream could not be merged automatically. The build still uses the newest upstream code.'
-            exit 0
-          fi
-          if git push origin "HEAD:$GITHUB_REF_NAME"; then
-            echo 'Merged new upstream commits.' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo '::warning::GitHub refused the push, most likely because upstream changed a workflow file. Press "Sync fork" on the repository page, or add the SYNC_TOKEN secret. The build still uses the newest upstream code.'
-          fi
-
   check:
     name: Look for a new commit
+    # Upstream itself must never run this if the file ends up there.
     if: github.repository != 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-latest
     outputs:
@@ -287,7 +254,6 @@ jobs:
   release:
     name: Publish release
     needs: [check, build]
-    # "sync" is not needed here on purpose: a refused merge must not block a release.
     if: needs.build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
