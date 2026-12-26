@@ -1,4 +1,4 @@
-# NotCooler Splat Studio
+# Splat Studio
 
 Free, unofficial Windows builds of [LichtFeld Studio](https://github.com/MrNeRF/LichtFeld-Studio), the open-source 3D Gaussian Splatting workstation. This project is not affiliated with or endorsed by LichtFeld Studio.
 
