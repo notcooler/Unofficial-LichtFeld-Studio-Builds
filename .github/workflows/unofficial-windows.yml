@@ -89,24 +89,33 @@ jobs:
       CUDA_INSTALLER: https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe
       VCVARS: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat
       BUILD_DIR: b
+      # Windows limits paths to 260 characters, and GitHub's own work folder contains
+      # the repository name twice. Building in a short folder avoids that limit.
+      SRC: D:\s
+    defaults:
+      run:
+        working-directory: D:\s
     steps:
-      - name: Check out upstream
+      - name: Check out this repository's build files
         uses: actions/checkout@v7
         with:
-          repository: ${{ env.UPSTREAM }}
-          ref: ${{ needs.check.outputs.sha }}
-          fetch-depth: 0
-          submodules: recursive
           persist-credentials: false
 
-      - name: Check out this fork's build files
-        uses: actions/checkout@v7
-        with:
-          path: _fork
-          sparse-checkout: |
-            fork
-            .github/workflows
-          persist-credentials: false
+      - name: Download upstream's source
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --quiet --no-checkout "https://github.com/$env:UPSTREAM.git" $env:SRC
+          if ($LASTEXITCODE -ne 0) { throw 'Clone failed.' }
+          git -C $env:SRC checkout --quiet --detach $env:UPSTREAM_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Checkout failed.' }
+          git -C $env:SRC submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw 'Submodule download failed.' }
+          # Goes into the source archive, so the release holds the build scripts too.
+          New-Item -ItemType Directory -Force "$env:SRC\_fork\.github\workflows" | Out-Null
+          Copy-Item fork "$env:SRC\_fork\fork" -Recurse
+          Copy-Item .github\workflows\unofficial-windows.yml "$env:SRC\_fork\.github\workflows"
 
       - name: Apply branding
         shell: pwsh
@@ -149,12 +158,21 @@ jobs:
             Copy-Item .github/vcpkg-downloads/*.patch $downloads -Force
           }
 
+      - name: Fingerprint the library list
+        id: fingerprint
+        shell: bash
+        run: |
+          hash=$(git rev-parse HEAD:vcpkg.json HEAD:vcpkg-configuration.json HEAD:.github/overlays | git hash-object --stdin)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
       - name: Restore libraries
         id: libraries
         uses: actions/cache/restore@v6
         with:
-          path: ${{ env.BUILD_DIR }}/vcpkg_installed
-          key: unofficial-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          path: |
+            D:\s\b\vcpkg_installed
+            !D:\s\b\vcpkg_installed\vcpkg\blds
+          key: unofficial-vcpkg-${{ steps.fingerprint.outputs.hash }}
           restore-keys: unofficial-vcpkg-
 
       - name: Configure
@@ -173,7 +191,9 @@ jobs:
         if: always() && !cancelled() && steps.configure.outcome != 'skipped' && steps.libraries.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          path: |
+            D:\s\b\vcpkg_installed
+            !D:\s\b\vcpkg_installed\vcpkg\blds
           key: ${{ steps.libraries.outputs.cache-primary-key }}${{ steps.configure.outcome != 'success' && format('-partial-{0}', github.run_id) || '' }}
 
       - name: Build
@@ -192,10 +212,10 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
           path: |
-            ${{ env.BUILD_DIR }}/CMakeCache.txt
-            ${{ env.BUILD_DIR }}/CMakeFiles/CMakeConfigureLog.yaml
-            ${{ env.BUILD_DIR }}/vcpkg-manifest-install.log
-            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/blds/**/*.log
+            D:/s/b/CMakeCache.txt
+            D:/s/b/CMakeFiles/CMakeConfigureLog.yaml
+            D:/s/b/vcpkg-manifest-install.log
+            D:/s/b/vcpkg_installed/vcpkg/blds/**/*.log
 
       - name: Package program
         shell: pwsh
@@ -232,7 +252,7 @@ jobs:
         run: |
           {
             comm -23 <(git ls-files --recurse-submodules | LC_ALL=C sort) <(git ls-files --deleted | LC_ALL=C sort)
-            git -C _fork ls-files fork .github/workflows/unofficial-windows.yml | sed 's|^|_fork/|'
+            find _fork -type f -not -path '*/__pycache__/*'
           } > "$RUNNER_TEMP/files.txt"
           tar -czf "release/$TAG-source.tar.gz" -T - < "$RUNNER_TEMP/files.txt"
           cd release
@@ -246,7 +266,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release
-          path: release/
+          path: D:/s/release/
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
