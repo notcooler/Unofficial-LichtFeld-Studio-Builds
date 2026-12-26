@@ -2,7 +2,7 @@
 
 Free, unofficial Windows builds of [LichtFeld Studio](https://github.com/MrNeRF/LichtFeld-Studio), the open-source 3D Gaussian Splatting workstation. This project is not affiliated with or endorsed by LichtFeld Studio.
 
-## [Download the latest Windows build](https://github.com/notcooler/LichtFeld-Studio/releases/latest)
+## [Download the latest Windows build](https://github.com/notcooler/Unofficial-LichtFeld-Studio-Builds/releases/latest)
 
 1. Download the `.zip` file and unzip it.
 2. Run the `.exe` in the folder. It is not code-signed, so Windows may show a warning.
