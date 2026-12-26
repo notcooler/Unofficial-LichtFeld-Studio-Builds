@@ -5,7 +5,7 @@
 #   2. downloads that source straight from upstream and builds it for Windows,
 #   3. publishes the zip, its checksum and the exact source as a GitHub Release.
 #
-# The source code stored in this fork is not used, so it never needs merging.
+# No upstream source is stored in this repository, so nothing needs merging.
 #
 # Running it installs the NVIDIA CUDA Toolkit silently, which accepts NVIDIA's EULA:
 # https://docs.nvidia.com/cuda/eula/index.html
