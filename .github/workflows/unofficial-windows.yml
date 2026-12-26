@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Fork-only workflow. Once a day it:
+#   1. merges new upstream commits into this fork,
+#   2. builds upstream's newest commit for Windows if it has no release yet,
+#   3. publishes the zip, its checksum and the exact source as a GitHub Release.
+#
+# Running it installs the NVIDIA CUDA Toolkit silently, which accepts NVIDIA's EULA:
+# https://docs.nvidia.com/cuda/eula/index.html
+name: Unofficial Windows Build
+
+on:
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: Upstream branch, tag or full commit to build
+        required: false
+        default: master
+        type: string
+      force:
+        description: Build even if this commit already has a release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unofficial-windows-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: MrNeRF/LichtFeld-Studio
+  UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+
+jobs:
+  sync:
+    name: Merge upstream into this fork
+    # Upstream itself must never run this if the file ends up there.
+    if: github.repository != 'MrNeRF/LichtFeld-Studio' && github.ref_name == 'master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          # GitHub's built-in token may not push changes to workflow files. The optional
+          # SYNC_TOKEN secret (a token with "contents" and "workflows" write) can.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge and push
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" master
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo 'Already up to date with upstream.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge upstream $(git rev-parse --short FETCH_HEAD)" FETCH_HEAD; then
+            git merge --abort || true
+            echo '::warning::Upstream could not be merged automatically. The build still uses the newest upstream code.'
+            exit 0
+          fi
+          if git push origin "HEAD:$GITHUB_REF_NAME"; then
+            echo 'Merged new upstream commits.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '::warning::GitHub refused the push, most likely because upstream changed a workflow file. Press "Sync fork" on the repository page, or add the SYNC_TOKEN secret. The build still uses the newest upstream code.'
+          fi
+
+  check:
+    name: Look for a new commit
+    if: github.repository != 'MrNeRF/LichtFeld-Studio'
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sha: ${{ steps.decide.outputs.sha }}
+      tag: ${{ steps.decide.outputs.tag }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          sha=$(gh api "repos/$UPSTREAM/commits/$UPSTREAM_REF" --jq .sha)
+          short=${sha:0:9}
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')
+          build=true
+          if [ "$FORCE" != true ] && grep -q -- "-$short-" <<< "$tags"; then
+            build=false
+          fi
+          {
+            echo "build=$build"
+            echo "sha=$sha"
+            # Must not start with "v": upstream's own workflows react to v* tags.
+            echo "tag=windows-$(date -u +%Y%m%d)-$short-r$GITHUB_RUN_NUMBER"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream commit $sha, build needed: $build" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build for Windows
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 355
+    # Upstream's code runs in this job, so its token stays read-only.
+    permissions:
+      contents: read
+    env:
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+      TAG: ${{ needs.check.outputs.tag }}
+      VCPKG_ROOT: ${{ github.workspace }}\..\vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}\..\vcpkg-downloads
+      VCPKG_BUILD_TYPE: release
+      CUDA_PATH: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8
+      CUDA_PATH_V12_8: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8
+      CUDA_INSTALLER: https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe
+      VCVARS: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat
+      BUILD_DIR: b
+    steps:
+      - name: Check out upstream
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out this fork's build files
+        uses: actions/checkout@v7
+        with:
+          path: _fork
+          sparse-checkout: |
+            fork
+            .github/workflows
+          persist-credentials: false
+
+      - name: Apply branding
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pillow
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python _fork/fork/apply_branding.py .
+          exit $LASTEXITCODE
+
+      - name: Install CUDA
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda.exe'
+          curl.exe --fail --location --retry 5 --silent --show-error --output $installer $env:CUDA_INSTALLER
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA download failed.' }
+          Start-Process -FilePath $installer -ArgumentList '-y -s -accepteula -toolkit -override -noDisplayDriver' -Wait
+          Remove-Item $installer
+          if (-not (Test-Path "$env:CUDA_PATH\bin\nvcc.exe")) { throw 'CUDA was not installed.' }
+          "$env:CUDA_PATH\bin" >> $env:GITHUB_PATH
+
+      - name: Set up vcpkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = [IO.Path]::GetFullPath($env:VCPKG_ROOT)
+          $downloads = [IO.Path]::GetFullPath($env:VCPKG_DOWNLOADS)
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "VCPKG_DOWNLOADS=$downloads" >> $env:GITHUB_ENV
+          git clone --quiet https://github.com/microsoft/vcpkg.git $root
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg clone failed.' }
+          foreach ($attempt in 1..3) {
+            & "$root\bootstrap-vcpkg.bat" -disableMetrics
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { throw 'vcpkg setup failed.' }
+            Start-Sleep -Seconds (30 * $attempt)
+          }
+          New-Item -ItemType Directory -Force $downloads | Out-Null
+          if (Test-Path .github/vcpkg-downloads) {
+            Copy-Item .github/vcpkg-downloads/*.patch $downloads -Force
+          }
+
+      - name: Restore libraries
+        id: libraries
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          key: unofficial-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          restore-keys: unofficial-vcpkg-
+
+      - name: Configure
+        id: configure
+        shell: cmd
+        run: |
+          call "%VCVARS%"
+          for /L %%i in (1,1,3) do (
+            cmake -B %BUILD_DIR% -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_PORTABLE=ON -DBUILD_PYTHON_STUBS=OFF && exit /b 0
+            echo Configure attempt %%i failed.
+          )
+          exit /b 1
+
+      # Saved before the long compile, so a failed or slow build doesn't lose this work.
+      - name: Save libraries
+        if: always() && !cancelled() && steps.configure.outcome != 'skipped' && steps.libraries.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          key: ${{ steps.libraries.outputs.cache-primary-key }}${{ steps.configure.outcome != 'success' && format('-partial-{0}', github.run_id) || '' }}
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "%VCVARS%"
+          rem The shader compiler that runs during the build needs these DLLs.
+          set "PATH=%CD%\%BUILD_DIR%;%CD%\%BUILD_DIR%\vcpkg_installed\x64-windows\bin;%PATH%"
+          cmake --build %BUILD_DIR% -j %NUMBER_OF_PROCESSORS%
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ${{ env.BUILD_DIR }}/CMakeCache.txt
+            ${{ env.BUILD_DIR }}/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.BUILD_DIR }}/vcpkg-manifest-install.log
+            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/blds/**/*.log
+
+      - name: Package program
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --install $env:BUILD_DIR --prefix dist
+          if ($LASTEXITCODE -ne 0) { throw 'Install step failed.' }
+          if (-not (Get-ChildItem dist -Filter *.exe)) { throw 'The package has no program in it.' }
+          foreach ($notice in 'LICENSE', 'LICENSE-EXCEPTION.txt', 'THIRD-PARTY-LICENSES.md') {
+            if (-not (Test-Path "dist/$notice")) { throw "The package is missing $notice." }
+          }
+          $name = (Get-Content _fork/fork/brand.json -Raw | ConvertFrom-Json).name
+          $release = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/tag/$env:TAG"
+          @(
+            "$name, an unofficial build of LichtFeld Studio."
+            'Not affiliated with or endorsed by the LichtFeld Studio project.'
+            ''
+            "Modified on $(Get-Date -AsUTC -Format 'yyyy-MM-dd'): name, logos, splash screen and repository link."
+            "Based on: https://github.com/$env:UPSTREAM/tree/$env:UPSTREAM_SHA"
+            'License: GPL-3.0-or-later, see LICENSE and LICENSE-EXCEPTION.txt. There is no warranty.'
+            ''
+            "Complete source of this build: $release"
+            'Library versions and source addresses are pinned in vcpkg.json,'
+            'vcpkg-configuration.json and .github/overlays in that source.'
+          ) | Set-Content dist/UNOFFICIAL-BUILD.txt -Encoding utf8
+          New-Item -ItemType Directory release | Out-Null
+          Push-Location dist
+          7z a -tzip -mx=7 "../release/$env:TAG.zip" . | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Compression failed.' }
+          Pop-Location
+
+      - name: Package source
+        shell: bash
+        run: |
+          {
+            comm -23 <(git ls-files --recurse-submodules | LC_ALL=C sort) <(git ls-files --deleted | LC_ALL=C sort)
+            git -C _fork ls-files fork .github/workflows/unofficial-windows.yml | sed 's|^|_fork/|'
+          } > "$RUNNER_TEMP/files.txt"
+          tar -czf "release/$TAG-source.tar.gz" -T - < "$RUNNER_TEMP/files.txt"
+          cd release
+          sha256sum -- * > SHA256SUMS.txt
+          ls -l
+          if [ -n "$(find . -size +2047M)" ]; then
+            echo '::error::A file is over the 2 GB limit for GitHub release files.'
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  release:
+    name: Publish release
+    needs: [check, build]
+    # "sync" is not needed here on purpose: a refused merge must not block a release.
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+      SHA: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - name: Create release
+        run: |
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          cat > notes.md <<EOF
+          Unofficial Windows build of [LichtFeld Studio](https://github.com/$UPSTREAM), made from upstream commit [\`${SHA:0:9}\`](https://github.com/$UPSTREAM/tree/$SHA). Not affiliated with or endorsed by the project.
+
+          1. Download \`$TAG.zip\` and unzip it.
+          2. Run the \`.exe\` in the folder. It is not code-signed, so Windows may show a warning.
+
+          It needs an NVIDIA GPU (GTX 16 series or RTX) with driver 570 or newer.
+
+          \`$TAG-source.tar.gz\` holds the complete source of this build, under GPL-3.0-or-later.
+
+          If you like the program, please [support its developers](https://lichtfeld.io/#support-the-project).
+          EOF
+          # Uploaded as a draft first, so nobody sees a half-finished release.
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Windows build ${TAG#windows-}" --notes-file notes.md --draft
+          latest=true
+          [ "$UPSTREAM_REF" = master ] || latest=false
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest"
