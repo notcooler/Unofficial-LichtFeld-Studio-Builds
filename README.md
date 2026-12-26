@@ -11,7 +11,7 @@ You need an NVIDIA GPU (GTX 16 series or RTX) with driver 570 or newer.
 
 ## How it works
 
-Once a day, [a GitHub workflow](.github/workflows/unofficial-windows.yml) checks LichtFeld Studio for new commits. If there is new code, it downloads that source, builds it and publishes a release with the program, checksums and the exact source.
+Once a day, [a GitHub workflow](.github/workflows/unofficial-windows.yml) checks LichtFeld Studio for a new version release. If there is one, it downloads that source, builds it and publishes a release with the program, checksums and the exact source.
 
 LichtFeld Studio's source code is not stored here. For the source of a build, use the `-source.tar.gz` file in its release.
 

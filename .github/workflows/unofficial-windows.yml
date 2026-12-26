@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Fork-only workflow. Once a day it:
-#   1. looks up upstream's newest commit and stops if it already has a release,
+#   1. looks up upstream's newest version release and stops if it was already built,
 #   2. downloads that source straight from upstream and builds it for Windows,
 #   3. publishes the zip, its checksum and the exact source as a GitHub Release.
 #
@@ -17,12 +17,12 @@ on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: Upstream branch, tag or full commit to build
+        description: Upstream branch, tag or full commit to build (empty = newest version release)
         required: false
-        default: master
+        default: ''
         type: string
       force:
-        description: Build even if this commit already has a release
+        description: Build even if this version was already built
         required: false
         default: false
         type: boolean
@@ -36,11 +36,12 @@ concurrency:
 
 env:
   UPSTREAM: MrNeRF/LichtFeld-Studio
-  UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+  # Empty means upstream's newest version release.
+  UPSTREAM_REF: ${{ inputs.upstream_ref }}
 
 jobs:
   check:
-    name: Look for a new commit
+    name: Look for a new release
     # Upstream itself must never run this if the file ends up there.
     if: github.repository != 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-latest
@@ -48,13 +49,27 @@ jobs:
       build: ${{ steps.decide.outputs.build }}
       sha: ${{ steps.decide.outputs.sha }}
       tag: ${{ steps.decide.outputs.tag }}
+      version: ${{ steps.decide.outputs.version }}
     steps:
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force || false }}
         run: |
-          sha=$(gh api "repos/$UPSTREAM/commits/$UPSTREAM_REF" --jq .sha)
+          ref=$UPSTREAM_REF
+          version=
+          label=$(date -u +%Y%m%d)
+          if [ -z "$ref" ]; then
+            # Upstream also publishes model weights as releases, so only v1.2.3-style tags count.
+            version=$(gh api "repos/$UPSTREAM/releases?per_page=100" --jq '[.[] | select((.draft or .prerelease | not) and (.tag_name | test("^v[0-9]+([.][0-9]+)+$")))] | sort_by(.published_at) | last | .tag_name // empty')
+            if [ -z "$version" ]; then
+              echo '::error::No version release found upstream.'
+              exit 1
+            fi
+            ref=$version
+            label=$version
+          fi
+          sha=$(gh api "repos/$UPSTREAM/commits/$ref" --jq .sha)
           short=${sha:0:9}
           tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')
           build=true
@@ -65,9 +80,10 @@ jobs:
             echo "build=$build"
             echo "sha=$sha"
             # Must not start with "v": upstream's own workflows react to v* tags.
-            echo "tag=windows-$(date -u +%Y%m%d)-$short-r$GITHUB_RUN_NUMBER"
+            echo "tag=windows-$label-$short-r$GITHUB_RUN_NUMBER"
+            echo "version=$version"
           } >> "$GITHUB_OUTPUT"
-          echo "Upstream commit $sha, build needed: $build" >> "$GITHUB_STEP_SUMMARY"
+          echo "Upstream $ref ($sha), build needed: $build" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build for Windows
@@ -282,6 +298,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.check.outputs.tag }}
       SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -292,7 +309,7 @@ jobs:
         run: |
           (cd release && sha256sum --check SHA256SUMS.txt)
           cat > notes.md <<EOF
-          Unofficial Windows build of [LichtFeld Studio](https://github.com/$UPSTREAM), made from upstream commit [\`${SHA:0:9}\`](https://github.com/$UPSTREAM/tree/$SHA). Not affiliated with or endorsed by the project.
+          Unofficial Windows build of [LichtFeld Studio](https://github.com/$UPSTREAM), made from upstream ${VERSION:-development} code, commit [\`${SHA:0:9}\`](https://github.com/$UPSTREAM/tree/$SHA). Not affiliated with or endorsed by the project.
 
           1. Download \`$TAG.zip\` and unzip it.
           2. Run the \`.exe\` in the folder. It is not code-signed, so Windows may show a warning.
@@ -305,7 +322,8 @@ jobs:
           EOF
           # Uploaded as a draft first, so nobody sees a half-finished release.
           gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Windows build ${TAG#windows-}" --notes-file notes.md --draft
-          latest=true
-          [ "$UPSTREAM_REF" = master ] || latest=false
+            --title "Windows build ${VERSION:-${TAG#windows-}}" --notes-file notes.md --draft
+          # Only version releases become the "latest" download, not manual test builds.
+          latest=false
+          [ -z "$VERSION" ] || latest=true
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest"
